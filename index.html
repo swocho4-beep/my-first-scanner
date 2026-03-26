@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>AI Trading Signal Scanner</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>◈</text></svg>"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@300;400;500&display=swap');
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #06080C; min-height: 100vh; }
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-track { background: #0A0E14; }
+  ::-webkit-scrollbar-thumb { background: #1A2535; border-radius: 2px; }
+  @keyframes pulse  { 0%,100%{opacity:1} 50%{opacity:.2} }
+  @keyframes scanln { 0%{top:-60px} 100%{top:100vh} }
+  @keyframes fadein { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+  @keyframes spin   { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+  @keyframes blink  { 0%,100%{opacity:1} 49%{opacity:1} 50%{opacity:0} }
+  .btn { transition: opacity .15s, border-color .15s, box-shadow .15s; cursor: pointer; }
+  .btn:hover:not(:disabled) { opacity: .8; }
+  .btn:disabled { cursor: not-allowed; }
+  /* Key modal */
+  .modal-overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,.85);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 9999; backdrop-filter: blur(6px);
+  }
+  .modal-box {
+    background: #0A0E14; border: 1px solid #1A2A3A; border-radius: 8px;
+    padding: 32px; max-width: 440px; width: 90%; animation: fadein .3s ease;
+  }
+  input[type=password], input[type=text] {
+    background: #06080C; border: 1px solid #1A2A3A; color: #C8DCF0;
+    padding: 10px 14px; border-radius: 4px; font-family: 'DM Mono', monospace;
+    font-size: 13px; width: 100%; outline: none; letter-spacing: 1px;
+  }
+  input:focus { border-color: #2A4060; }
+  /* Scanline */
+  .scanline {
+    pointer-events: none; position: fixed; left: 0; right: 0; height: 60px;
+    background: linear-gradient(transparent, rgba(120,200,255,.04), transparent);
+    animation: scanln 7s linear infinite; z-index: 100;
+  }
+  /* Ticker tape */
+  .ticker-wrap { overflow: hidden; white-space: nowrap; background: #080C12;
+    border-bottom: 1px solid #0E1820; padding: 5px 0; }
+  .ticker-inner { display: inline-block; animation: scroll-left 30s linear infinite; }
+  @keyframes scroll-left { 0%{transform:translateX(0)} 100%{transform:translateX(-50%)} }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback, useEffect, useRef } = React;
+
+/* ───── constants ───── */
+const ASSETS = [
+  { symbol:"BTC",    label:"BTC/USD",    accent:"#F7931A", type:"crypto" },
+  { symbol:"ETH",    label:"ETH/USD",    accent:"#627EEA", type:"crypto" },
+  { symbol:"BNB",    label:"BNB/USD",    accent:"#F3BA2F", type:"crypto" },
+  { symbol:"SOL",    label:"SOL/USD",    accent:"#9945FF", type:"crypto" },
+  { symbol:"XRP",    label:"XRP/USD",    accent:"#00AAE4", type:"crypto" },
+  { symbol:"DOGE",   label:"DOGE/USD",   accent:"#C2A633", type:"crypto" },
+  { symbol:"XAUUSD", label:"GOLD/USD",   accent:"#FFD700", type:"commodity" },
+  { symbol:"XAGUSD", label:"SILVER/USD", accent:"#C0C0C0", type:"commodity" },
+];
+const TIMEFRAMES = ["1 minute","5 minutes","15 minutes","30 minutes","1 hour","4 hours"];
+const TF_SHORT   = ["1M","5M","15M","30M","1H","4H"];
+const SIG_META = {
+  "STRONG BUY":  { color:"#00FF9D", glow:"#00FF9D33", icon:"▲▲" },
+  "BUY":         { color:"#00CC70", glow:"#00CC7022", icon:"▲"  },
+  "NEUTRAL":     { color:"#FFBE00", glow:"#FFBE0018", icon:"━"  },
+  "SELL":        { color:"#FF5C7A", glow:"#FF5C7A22", icon:"▼"  },
+  "STRONG SELL": { color:"#FF2050", glow:"#FF205033", icon:"▼▼" },
+};
+const IND_COLOR = {
+  BULLISH:"#00CC70", BEARISH:"#FF5C7A",
+  UPTREND:"#00CC70", DOWNTREND:"#FF5C7A",
+  UPPER:"#FF5C7A",   LOWER:"#00CC70",
+  NEUTRAL:"#3A5068", MIDDLE:"#3A5068",
+};
+const sm  = sig => SIG_META[sig] || { color:"#2A3A4A", glow:"#0000", icon:"◌" };
+const ic  = v   => IND_COLOR[v]  || "#3A5068";
+const rc  = t   => t==="buy"?"#00CC70":t==="sell"?"#FF5C7A":"#2A3A4A";
+const STEPS = ["Fetching live price…","Running RSI + MACD…","Analyzing EMA + BB…","Generating signal…"];
+
+/* ───── API key storage ───── */
+const KEY_STORE = "anthropic_api_key_v1";
+const saveKey   = k  => localStorage.setItem(KEY_STORE, k.trim());
+const loadKey   = () => localStorage.getItem(KEY_STORE) || "";
+const clearKey  = () => localStorage.removeItem(KEY_STORE);
+
+/* ───── sub-components ───── */
+function RadialMeter({ pct, color }) {
+  const R = 30, C = 2*Math.PI*R;
+  return (
+    <svg viewBox="0 0 80 80" width="80" height="80">
+      <circle cx="40" cy="40" r={R} fill="none" stroke="#0E1820" strokeWidth="7"/>
+      <circle cx="40" cy="40" r={R} fill="none" stroke={color} strokeWidth="7"
+        strokeDasharray={`${C*pct/100} ${C}`} strokeLinecap="round"
+        transform="rotate(-90 40 40)"
+        style={{filter:`drop-shadow(0 0 6px ${color})`}}/>
+      <text x="40" y="45" textAnchor="middle" fill={color}
+        style={{fontSize:"14px",fontFamily:"monospace",fontWeight:"bold"}}>{pct}%</text>
+    </svg>
+  );
+}
+
+function ScoreBar({ score }) {
+  const n = Math.min(Math.max(score,-6),6);
+  const pct = ((n+6)/12)*100;
+  const color = n>=2?"#00CC70":n<=-2?"#FF5C7A":"#FFBE00";
+  return (
+    <div style={{position:"relative",height:"5px",background:"#0E1820",borderRadius:"3px",overflow:"hidden"}}>
+      <div style={{position:"absolute",left:`${pct<50?pct:50}%`,width:`${Math.abs(pct-50)}%`,
+        height:"100%",background:color,borderRadius:"3px",boxShadow:`0 0 6px ${color}`}}/>
+      <div style={{position:"absolute",left:"50%",top:"-1px",width:"1px",height:"7px",background:"#0A0E14"}}/>
+    </div>
+  );
+}
+
+/* ───── API Key Modal ───── */
+function KeyModal({ onSave }) {
+  const [val, setVal] = useState("");
+  const [show, setShow] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = () => {
+    const k = val.trim();
+    if (!k.startsWith("sk-ant-")) { setErr("Key must start with sk-ant-"); return; }
+    saveKey(k);
+    onSave(k);
+  };
+
+  return (
+    <div className="modal-overlay">
+      <div className="modal-box">
+        {/* Logo */}
+        <div style={{textAlign:"center",marginBottom:"24px"}}>
+          <div style={{fontSize:"32px",marginBottom:"8px"}}>◈</div>
+          <div style={{color:"#C8DCF0",fontSize:"16px",letterSpacing:"3px",fontWeight:"500"}}>AI SIGNAL SCANNER</div>
+          <div style={{color:"#2A3A4A",fontSize:"10px",letterSpacing:"2px",marginTop:"4px"}}>ENTER YOUR ANTHROPIC API KEY</div>
+        </div>
+
+        <div style={{marginBottom:"16px"}}>
+          <div style={{fontSize:"10px",color:"#2A3A4A",letterSpacing:"2px",marginBottom:"8px"}}>API KEY</div>
+          <div style={{position:"relative"}}>
+            <input
+              type={show?"text":"password"}
+              placeholder="sk-ant-api03-..."
+              value={val}
+              onChange={e=>{setVal(e.target.value);setErr("");}}
+              onKeyDown={e=>e.key==="Enter"&&submit()}
+              style={{paddingRight:"48px"}}
+              autoFocus
+            />
+            <button onClick={()=>setShow(s=>!s)} style={{
+              position:"absolute",right:"10px",top:"50%",transform:"translateY(-50%)",
+              background:"none",border:"none",color:"#3A5068",cursor:"pointer",fontSize:"14px"
+            }}>{show?"🙈":"👁"}</button>
+          </div>
+          {err && <div style={{color:"#FF5C7A",fontSize:"10px",marginTop:"6px"}}>{err}</div>}
+        </div>
+
+        <button className="btn" onClick={submit} style={{
+          width:"100%",background:"linear-gradient(135deg,#0E2030,#0A1825)",
+          border:"1px solid #2A4060",color:"#6A9ABD",padding:"12px",
+          borderRadius:"4px",fontFamily:"'DM Mono',monospace",fontSize:"12px",
+          letterSpacing:"3px",marginBottom:"20px"
+        }}>▶ START SCANNING</button>
+
+        <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"4px",padding:"14px",fontSize:"10px",color:"#2A3A4A",lineHeight:1.8}}>
+          <div style={{color:"#3A5068",marginBottom:"6px",letterSpacing:"1px"}}>HOW TO GET YOUR KEY</div>
+          <div>1. Go to <a href="https://console.anthropic.com" target="_blank" rel="noreferrer" style={{color:"#4A7AAD"}}>console.anthropic.com</a></div>
+          <div>2. Sign up / log in → <strong style={{color:"#4A6070"}}>API Keys</strong></div>
+          <div>3. Click <strong style={{color:"#4A6070"}}>Create Key</strong> → copy it here</div>
+          <div style={{marginTop:"8px",color:"#1A2A3A"}}>Your key is saved locally in your browser only.<br/>Never sent anywhere except Anthropic's API.</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ───── Ticker tape ───── */
+function Ticker({ prices }) {
+  if (!prices.length) return null;
+  const items = [...prices,...prices];
+  return (
+    <div className="ticker-wrap">
+      <div className="ticker-inner">
+        {items.map((p,i)=>(
+          <span key={i} style={{
+            display:"inline-block",marginRight:"32px",
+            fontSize:"10px",letterSpacing:"1px",
+            color: p.change>=0?"#00CC70":"#FF5C7A"
+          }}>
+            <span style={{color:"#2A3A4A",marginRight:"6px"}}>{p.label}</span>
+            <span style={{color:"#C8DCF0",marginRight:"4px"}}>${p.price}</span>
+            <span>{p.change>=0?"▲":"▼"} {Math.abs(p.change)}%</span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ───── Main App ───── */
+function App() {
+  const [apiKey, setApiKey]   = useState(loadKey);
+  const [asset, setAsset]     = useState(ASSETS[0]);
+  const [tfIdx, setTfIdx]     = useState(1);
+  const [result, setResult]   = useState(null);
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError]     = useState(null);
+  const [tab, setTab]         = useState("CRYPTO");
+  const [loadStep, setLoadStep] = useState(0);
+  const [tickerPrices]        = useState([
+    {label:"BTC/USD",price:"84,320",change:1.2},
+    {label:"ETH/USD",price:"3,241",change:-0.8},
+    {label:"SOL/USD",price:"142.5",change:2.1},
+    {label:"XRP/USD",price:"0.6120",change:0.4},
+    {label:"GOLD",   price:"3,021",change:0.3},
+    {label:"SILVER", price:"33.82",change:-0.5},
+    {label:"BNB/USD",price:"592",change:1.0},
+    {label:"DOGE",   price:"0.1721",change:-1.3},
+  ]);
+  const ivRef = useRef(null);
+
+  const filteredAssets = ASSETS.filter(a => tab==="CRYPTO" ? a.type==="crypto" : a.type==="commodity");
+  const meta = result ? sm(result.signal) : null;
+
+  const analyze = useCallback(async () => {
+    if (!apiKey) return;
+    setLoading(true); setError(null); setResult(null); setLoadStep(0);
+    clearInterval(ivRef.current);
+    ivRef.current = setInterval(()=>setLoadStep(s=>Math.min(s+1,STEPS.length-1)), 2000);
+
+    const assetName = asset.symbol==="XAUUSD" ? "Gold (XAU/USD)"
+                    : asset.symbol==="XAGUSD" ? "Silver (XAG/USD)"
+                    : `${asset.symbol}/USD`;
+
+    const prompt = `You are a professional trading signal analyst.
+
+Analyze ${assetName} on the ${TIMEFRAMES[tfIdx]} timeframe RIGHT NOW using live market data.
+
+Use web_search to find:
+1. Current live price of ${assetName}
+2. Recent price movement and trend direction
+${asset.type==="commodity"?"3. USD strength, inflation data, or Fed news affecting precious metals today":"3. Recent market sentiment and news for "+asset.symbol}
+
+Then estimate these technical indicators based on current price conditions:
+- RSI(14): oversold below 30 / overbought above 70 / neutral between
+- MACD: bullish or bearish momentum
+- EMA 9 vs EMA 21: uptrend if EMA9 > EMA21, downtrend if below
+- Bollinger Bands: is price near upper, lower, or middle band
+
+Respond ONLY with a single valid JSON object. No markdown fences, no explanation, no preamble:
+{
+  "signal": "STRONG BUY" or "BUY" or "NEUTRAL" or "SELL" or "STRONG SELL",
+  "confidence": number between 40 and 88,
+  "price": current price as a number,
+  "score": integer from -6 to 6,
+  "rsi": number or null,
+  "macd": "BULLISH" or "BEARISH" or "NEUTRAL",
+  "ema": "UPTREND" or "DOWNTREND" or "NEUTRAL",
+  "bb": "UPPER" or "LOWER" or "MIDDLE",
+  "reasons": [{"txt": "reason text", "t": "buy" or "sell" or "neutral"}],
+  "summary": "one sentence plain English summary"
+}`;
+
+    try {
+      const messages = [{ role:"user", content:prompt }];
+      let finalText = "";
+
+      for (let turn=0; turn<10; turn++) {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method:"POST",
+          headers:{
+            "Content-Type":"application/json",
+            "x-api-key": apiKey,
+            "anthropic-version":"2023-06-01",
+            "anthropic-dangerous-direct-browser-access":"true",
+          },
+          body: JSON.stringify({
+            model:"claude-sonnet-4-20250514",
+            max_tokens:1024,
+            tools:[{type:"web_search_20250305",name:"web_search"}],
+            messages,
+          }),
+        });
+
+        if (res.status===401) { clearKey(); setApiKey(""); throw new Error("Invalid API key — please re-enter."); }
+        if (!res.ok) throw new Error(`API error ${res.status}: ${await res.text()}`);
+        const data = await res.json();
+
+        const textBlocks = data.content.filter(b=>b.type==="text");
+        if (textBlocks.length) finalText = textBlocks.map(b=>b.text).join("\n");
+
+        if (data.stop_reason==="end_turn") break;
+
+        if (data.stop_reason==="tool_use") {
+          messages.push({role:"assistant", content:data.content});
+          const results = data.content
+            .filter(b=>b.type==="tool_use")
+            .map(b=>({
+              type:"tool_result",
+              tool_use_id:b.id,
+              content: b.type==="tool_use" && b.name==="web_search"
+                ? (b.output ? JSON.stringify(b.output) : JSON.stringify({query:b.input?.query||""}))
+                : JSON.stringify(b.input||{}),
+            }));
+          messages.push({role:"user", content:results});
+          setLoadStep(s=>Math.min(s+1, STEPS.length-1));
+        } else break;
+      }
+
+      // Extract JSON — try strict match first, fall back to loose
+      let parsed = null;
+      const strict = finalText.match(/\{[\s\S]*?\}(?=\s*$)/);
+      const loose  = finalText.match(/\{[\s\S]*\}/);
+      const raw    = strict ? strict[0] : (loose ? loose[0] : null);
+      if (!raw) throw new Error("No JSON found. Raw response: " + finalText.slice(0,200));
+      try { parsed = JSON.parse(raw); }
+      catch(e) { throw new Error("JSON parse failed: " + e.message); }
+
+      const r = { ...parsed, time: new Date().toLocaleTimeString() };
+      setResult(r);
+      setHistory(h=>[{signal:r.signal,price:r.price,time:r.time,asset:asset.label,tf:TF_SHORT[tfIdx]},...h].slice(0,10));
+    } catch(e) {
+      setError(e.message);
+    }
+    clearInterval(ivRef.current);
+    setLoading(false);
+  }, [apiKey, asset, tfIdx]);
+
+  if (!apiKey) return <KeyModal onSave={k=>{setApiKey(k);}}/>;
+
+  return (
+    <div style={{fontFamily:"'DM Mono','Fira Mono',monospace",background:"#06080C",minHeight:"100vh",color:"#8AA0B8"}}>
+      <div className="scanline"/>
+
+      {/* Header */}
+      <div style={{background:"#080C12",borderBottom:"1px solid #0E1820",padding:"12px 20px",
+        display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:"8px"}}>
+        <div style={{display:"flex",alignItems:"center",gap:"12px"}}>
+          <div style={{
+            width:"32px",height:"32px",borderRadius:"6px",
+            background:`linear-gradient(135deg,${asset.accent}18,${asset.accent}38)`,
+            border:`1px solid ${asset.accent}44`,
+            display:"flex",alignItems:"center",justifyContent:"center",
+            fontSize:"16px",boxShadow:`0 0 14px ${asset.accent}18`
+          }}>◈</div>
+          <div>
+            <div style={{fontSize:"9px",letterSpacing:"4px",color:"#1A2A3A"}}>AI TRADING SIGNAL SCANNER</div>
+            <div style={{fontSize:"15px",fontWeight:"500",color:"#C8DCF0",letterSpacing:"1px",marginTop:"1px"}}>
+              <span style={{color:asset.accent}}>{asset.label}</span>
+              <span style={{fontSize:"10px",color:"#1A3048",marginLeft:"8px"}}>[{TF_SHORT[tfIdx]}]</span>
+              <span style={{fontSize:"9px",color:"#0E1820",marginLeft:"8px",animation:"blink 1s infinite"}}>●</span>
+            </div>
+          </div>
+        </div>
+
+        <div style={{display:"flex",alignItems:"center",gap:"10px"}}>
+          {loading && (
+            <div style={{fontSize:"10px",color:"#FFBE00",letterSpacing:"2px",display:"flex",alignItems:"center",gap:"6px"}}>
+              <div style={{width:"6px",height:"6px",borderRadius:"50%",background:"#FFBE00",animation:"pulse .7s infinite"}}/>
+              {STEPS[loadStep]}
+            </div>
+          )}
+          <button className="btn" onClick={analyze} disabled={loading} style={{
+            background:loading?"#0E1820":"linear-gradient(135deg,#0E2030,#0A1825)",
+            border:`1px solid ${loading?"#1A2535":"#2A4060"}`,
+            color:loading?"#1A2A3A":"#6A9ABD",
+            padding:"8px 22px",fontSize:"11px",letterSpacing:"2px",
+            borderRadius:"3px",fontFamily:"inherit",boxShadow:loading?"none":"0 0 12px #0A1825"
+          }}>{loading?"···":"▶ SCAN MARKET"}</button>
+          <button className="btn" onClick={()=>{clearKey();setApiKey("");setResult(null);setError(null);}}
+            title="Change API key" style={{
+              background:"none",border:"1px solid #0E1820",color:"#2A3A4A",
+              padding:"8px 10px",borderRadius:"3px",fontFamily:"inherit",fontSize:"11px"
+            }}>⚙</button>
+        </div>
+      </div>
+
+      {/* Ticker */}
+      <Ticker prices={tickerPrices}/>
+
+      <div style={{padding:"14px 16px",display:"flex",flexDirection:"column",gap:"10px",maxWidth:"960px",margin:"0 auto"}}>
+
+        {/* Tab selector */}
+        <div style={{display:"flex",gap:"2px",background:"#080C12",border:"1px solid #0E1820",
+          borderRadius:"4px",padding:"3px",width:"fit-content"}}>
+          {["CRYPTO","COMMODITY"].map(t=>(
+            <button key={t} className="btn" onClick={()=>{setTab(t);setResult(null);setAsset(ASSETS.find(a=>a.type===(t==="CRYPTO"?"crypto":"commodity")));}} style={{
+              background:tab===t?"#0E1820":"transparent",
+              border:tab===t?"1px solid #1A3050":"1px solid transparent",
+              color:tab===t?"#6A9ABD":"#2A3A4A",
+              padding:"5px 18px",fontSize:"10px",letterSpacing:"2px",
+              borderRadius:"2px",fontFamily:"inherit"
+            }}>{t==="CRYPTO"?"⬡ ":"◈ "}{t}</button>
+          ))}
+        </div>
+
+        {/* Asset + TF */}
+        <div style={{display:"flex",gap:"8px",flexWrap:"wrap"}}>
+          <div style={{display:"flex",gap:"2px",flexWrap:"wrap",flex:1,background:"#080C12",
+            padding:"3px",borderRadius:"4px",border:"1px solid #0E1820"}}>
+            {filteredAssets.map(a=>(
+              <button key={a.symbol} className="btn" onClick={()=>{setAsset(a);setResult(null);}} style={{
+                background:asset.symbol===a.symbol?"#0E1820":"transparent",
+                border:asset.symbol===a.symbol?`1px solid ${a.accent}44`:"1px solid transparent",
+                color:asset.symbol===a.symbol?a.accent:"#2A3A4A",
+                padding:"5px 12px",fontSize:"10px",borderRadius:"2px",fontFamily:"inherit"
+              }}>{a.label}</button>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:"2px",background:"#080C12",padding:"3px",
+            borderRadius:"4px",border:"1px solid #0E1820"}}>
+            {TF_SHORT.map((t,i)=>(
+              <button key={t} className="btn" onClick={()=>{setTfIdx(i);setResult(null);}} style={{
+                background:tfIdx===i?"#0E1820":"transparent",
+                border:tfIdx===i?"1px solid #1A3050":"1px solid transparent",
+                color:tfIdx===i?"#6A9ABD":"#2A3A4A",
+                padding:"5px 10px",fontSize:"10px",borderRadius:"2px",fontFamily:"inherit"
+              }}>{t}</button>
+            ))}
+          </div>
+        </div>
+
+        {/* Idle */}
+        {!result&&!loading&&!error&&(
+          <div style={{background:"#080C12",border:"1px dashed #0E1820",borderRadius:"4px",
+            padding:"52px 20px",textAlign:"center",animation:"fadein .4s ease"}}>
+            <div style={{fontSize:"30px",marginBottom:"12px",opacity:.3}}>{tab==="CRYPTO"?"⬡":"◈"}</div>
+            <div style={{color:"#1A2A3A",fontSize:"11px",letterSpacing:"3px"}}>READY TO SCAN</div>
+            <div style={{color:"#0E1820",fontSize:"10px",marginTop:"6px"}}>Select asset & timeframe → press SCAN MARKET</div>
+          </div>
+        )}
+
+        {/* Loading */}
+        {loading&&(
+          <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"4px",
+            padding:"48px 20px",textAlign:"center",animation:"fadein .3s ease"}}>
+            <div style={{display:"inline-flex",gap:"5px",marginBottom:"16px"}}>
+              {[0,1,2,3].map(i=>(
+                <div key={i} style={{
+                  width:"5px",height:i<=loadStep?"28px":"14px",borderRadius:"2px",
+                  background:i<=loadStep?"#FFBE00":"#0E1820",
+                  boxShadow:i<=loadStep?"0 0 8px #FFBE00":"none",
+                  transition:"all .4s ease",transitionDelay:`${i*.1}s`
+                }}/>
+              ))}
+            </div>
+            <div style={{color:"#FFBE00",fontSize:"11px",letterSpacing:"3px"}}>{STEPS[loadStep]}</div>
+            <div style={{color:"#1A2A3A",fontSize:"10px",marginTop:"6px"}}>{asset.label} · {TF_SHORT[tfIdx]}</div>
+          </div>
+        )}
+
+        {/* Error */}
+        {error&&(
+          <div style={{background:"#0E0810",border:"1px solid #FF205044",borderRadius:"4px",
+            padding:"14px 16px",animation:"fadein .3s ease"}}>
+            <div style={{color:"#FF5C7A",fontSize:"11px",marginBottom:"4px",lineHeight:1.6}}>⚠ {error}</div>
+            <div style={{color:"#3A1A2A",fontSize:"10px"}}>Please try again or check your API key (⚙ button).</div>
+          </div>
+        )}
+
+        {/* Result */}
+        {result&&meta&&(
+          <div style={{animation:"fadein .4s ease",display:"flex",flexDirection:"column",gap:"10px"}}>
+
+            {/* Signal banner */}
+            <div style={{
+              background:"#080C12",border:`1px solid ${meta.color}22`,
+              borderLeft:`3px solid ${meta.color}`,borderRadius:"4px",
+              padding:"18px 20px",
+              display:"grid",gridTemplateColumns:"1fr auto auto auto",gap:"20px",alignItems:"center",
+              boxShadow:`inset 0 0 40px ${meta.glow}`
+            }}>
+              <div>
+                <div style={{fontSize:"9px",letterSpacing:"4px",color:"#1A2A3A",marginBottom:"8px"}}>
+                  SIGNAL · {TF_SHORT[tfIdx]} · {result.time}
+                </div>
+                <div style={{fontSize:"26px",fontWeight:"500",color:meta.color,letterSpacing:"2px",
+                  textShadow:`0 0 20px ${meta.color}88`,marginBottom:"8px"}}>
+                  {meta.icon} {result.signal}
+                </div>
+                <div style={{fontSize:"11px",color:"#3A5068",lineHeight:1.7,maxWidth:"260px"}}>
+                  {result.summary}
+                </div>
+              </div>
+
+              <div style={{textAlign:"center"}}>
+                <div style={{fontSize:"9px",letterSpacing:"3px",color:"#1A2A3A",marginBottom:"6px"}}>CONFIDENCE</div>
+                <RadialMeter pct={result.confidence} color={meta.color}/>
+              </div>
+
+              <div>
+                <div style={{fontSize:"9px",letterSpacing:"3px",color:"#1A2A3A",marginBottom:"6px"}}>LIVE PRICE</div>
+                <div style={{fontSize:"20px",color:"#C8DCF0",fontWeight:"500",letterSpacing:"1px"}}>
+                  ${Number(result.price).toLocaleString("en",{maximumFractionDigits:asset.type==="commodity"?2:4})}
+                </div>
+                <div style={{fontSize:"10px",color:"#1A2A3A",marginTop:"3px"}}>{asset.label}</div>
+              </div>
+
+              <div style={{
+                background:result.signal.includes("BUY")?"#001A0A":result.signal.includes("SELL")?"#150008":"#080C12",
+                border:`1px solid ${meta.color}22`,borderRadius:"4px",
+                padding:"14px 18px",textAlign:"center",minWidth:"140px"
+              }}>
+                <div style={{fontSize:"9px",letterSpacing:"2px",color:"#1A2A3A",marginBottom:"8px"}}>DIRECTION</div>
+                {result.signal==="NEUTRAL" ? (
+                  <>
+                    <div style={{fontSize:"22px"}}>⏳</div>
+                    <div style={{color:"#FFBE00",fontSize:"12px",fontWeight:"500",marginTop:"4px"}}>WAIT</div>
+                    <div style={{color:"#2A3A4A",fontSize:"9px",marginTop:"3px"}}>No clear trend</div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{fontSize:"22px"}}>{result.signal.includes("BUY")?"📈":"📉"}</div>
+                    <div style={{color:meta.color,fontSize:"12px",fontWeight:"500",marginTop:"4px",letterSpacing:"1px"}}>
+                      {result.signal.includes("BUY")?"CALL / BUY ↑":"PUT / SELL ↓"}
+                    </div>
+                    <div style={{color:"#2A3A4A",fontSize:"9px",marginTop:"4px",lineHeight:1.5}}>
+                      Deriv.com<br/>ExpertOption
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Indicator tiles */}
+            <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:"6px"}}>
+              {[
+                { label:"RSI (14)", val: result.rsi?Number(result.rsi).toFixed(1):"—",
+                  sub: !result.rsi?"N/A":result.rsi<30?"OVERSOLD":result.rsi>70?"OVERBOUGHT":"NEUTRAL",
+                  color: !result.rsi?"#2A3A4A":result.rsi<30?"#00CC70":result.rsi>70?"#FF5C7A":"#2A3A4A" },
+                { label:"MACD",    val:result.macd||"—",
+                  sub:result.macd==="BULLISH"?"BUY PRESSURE":result.macd==="BEARISH"?"SELL PRESSURE":"FLAT",
+                  color:ic(result.macd) },
+                { label:"EMA 9/21",val:result.ema||"—",
+                  sub:result.ema==="UPTREND"?"GOING UP":result.ema==="DOWNTREND"?"GOING DOWN":"SIDEWAYS",
+                  color:ic(result.ema) },
+                { label:"BOLLINGER",val:result.bb||"—",
+                  sub:result.bb==="UPPER"?"OVERBOUGHT ZONE":result.bb==="LOWER"?"OVERSOLD ZONE":"NORMAL RANGE",
+                  color:ic(result.bb) },
+              ].map(ind=>(
+                <div key={ind.label} style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"3px",padding:"12px 14px"}}>
+                  <div style={{fontSize:"9px",letterSpacing:"2px",color:"#1A2A3A",marginBottom:"6px"}}>{ind.label}</div>
+                  <div style={{fontSize:"13px",fontWeight:"500",color:"#C8DCF0",marginBottom:"4px"}}>{ind.val}</div>
+                  <div style={{fontSize:"9px",letterSpacing:"1px",color:ind.color}}>{ind.sub}</div>
+                </div>
+              ))}
+              <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"3px",padding:"12px 14px"}}>
+                <div style={{fontSize:"9px",letterSpacing:"2px",color:"#1A2A3A",marginBottom:"6px"}}>SCORE</div>
+                <div style={{fontSize:"13px",fontWeight:"500",color:"#C8DCF0",marginBottom:"8px"}}>
+                  {(result.score>0?"+":"")+result.score} / 6
+                </div>
+                <ScoreBar score={result.score}/>
+                <div style={{fontSize:"9px",color:result.score>=2?"#00CC70":result.score<=-2?"#FF5C7A":"#2A3A4A",marginTop:"5px",letterSpacing:"1px"}}>
+                  {result.score>=4?"VERY BULLISH":result.score>=2?"BULLISH":result.score<=-4?"VERY BEARISH":result.score<=-2?"BEARISH":"MIXED"}
+                </div>
+              </div>
+            </div>
+
+            {/* Reasons */}
+            <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"4px",padding:"14px"}}>
+              <div style={{fontSize:"9px",letterSpacing:"3px",color:"#1A2A3A",marginBottom:"10px"}}>SIGNAL ANALYSIS</div>
+              <div style={{display:"flex",flexDirection:"column",gap:"4px"}}>
+                {(result.reasons||[]).map((r,i)=>(
+                  <div key={i} style={{display:"flex",alignItems:"flex-start",gap:"10px",
+                    padding:"7px 10px",background:"#06080C",borderRadius:"2px",
+                    borderLeft:`2px solid ${rc(r.t)}`}}>
+                    <span style={{fontSize:"9px",color:rc(r.t),marginTop:"2px"}}>{r.t==="buy"?"▲":r.t==="sell"?"▼":"—"}</span>
+                    <span style={{fontSize:"11px",color:"#4A6070",lineHeight:1.6}}>{r.txt}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button className="btn" onClick={analyze} disabled={loading} style={{
+              background:"#080C12",border:`1px solid ${meta.color}33`,color:meta.color,
+              padding:"12px",fontSize:"11px",letterSpacing:"3px",
+              borderRadius:"3px",fontFamily:"inherit",width:"100%",
+              boxShadow:`0 0 16px ${meta.glow}`
+            }}>↻ RESCAN {asset.label}</button>
+          </div>
+        )}
+
+        {/* History */}
+        {history.length>0&&(
+          <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"4px",padding:"14px"}}>
+            <div style={{fontSize:"9px",letterSpacing:"3px",color:"#1A2A3A",marginBottom:"10px"}}>SCAN HISTORY</div>
+            <div style={{display:"flex",flexDirection:"column",gap:"2px"}}>
+              {history.map((h,i)=>{
+                const hm=sm(h.signal);
+                return (
+                  <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+                    padding:"6px 10px",background:i===0?"#0A0E14":"transparent",
+                    borderRadius:"2px",opacity:1-i*0.08}}>
+                    <span style={{fontSize:"9px",color:"#1A2A3A",minWidth:"70px"}}>{h.time}</span>
+                    <span style={{fontSize:"10px",color:"#1A2A3A",minWidth:"12px"}}>{h.tf}</span>
+                    <span style={{fontSize:"10px",color:"#2A3A4A",minWidth:"75px",marginLeft:"8px"}}>{h.asset}</span>
+                    <span style={{fontSize:"10px",color:hm.color,flex:1,letterSpacing:"1px"}}>{hm.icon} {h.signal}</span>
+                    <span style={{fontSize:"10px",color:"#2A3A4A"}}>${Number(h.price).toLocaleString("en",{maximumFractionDigits:2})}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
+          <div style={{background:"#080A06",border:"1px solid #0E1408",borderRadius:"3px",
+            padding:"10px 14px",fontSize:"9px",color:"#2A3A20",lineHeight:1.8,letterSpacing:"1px"}}>
+            ⚠ AI-POWERED · LIVE WEB SEARCH<br/>
+            NOT FINANCIAL ADVICE<br/>
+            ALWAYS USE DEMO ACCOUNT FIRST
+          </div>
+          <div style={{background:"#080C12",border:"1px solid #0E1820",borderRadius:"3px",
+            padding:"10px 14px",fontSize:"9px",color:"#1A2A3A",lineHeight:1.8}}>
+            <div style={{color:"#2A3A4A",marginBottom:"3px"}}>BEST PLATFORMS</div>
+            <div>deriv.com &nbsp;·&nbsp; expertoption.com</div>
+            <div>binance.com &nbsp;·&nbsp; bybit.com</div>
+          </div>
+        </div>
+
+        <div style={{textAlign:"center",padding:"8px 0",fontSize:"9px",color:"#0E1820",letterSpacing:"2px"}}>
+          AI SIGNAL SCANNER · POWERED BY CLAUDE + ANTHROPIC WEB SEARCH
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
